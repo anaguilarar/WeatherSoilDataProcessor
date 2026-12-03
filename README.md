@@ -234,7 +234,6 @@ Example 4 [(dssat_spatial_crop_simulation_pixel)](https://github.com/anaguilarar
 
 
 ## References
-
 Saxton, K. E., & Rawls, W. J. (2006). Soil water characteristic estimates by texture and organic matter for hydrologic solutions. Soil Science Society of America Journal, 70(5), 1569–1578. https://doi.org/10.2136/sssaj2005.0117
 
 Van Oijen, M., Haggar, J., Barrios, M., Büchi, L., Cerda, R., Cerretelli, S., López, E., De Melo, E., Filho, V., & Ospina, A. (2022). Ecosystem services from coffee agroforestry in Central America: estimation using the CAF2021 model. 1, 3. https://doi.org/10.1007/s10457-022-00755-6
