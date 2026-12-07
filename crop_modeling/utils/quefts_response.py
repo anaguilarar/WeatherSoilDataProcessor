@@ -29,6 +29,12 @@ at the same N), computed year by year (kg/ha and % of the yield with the managem
 The extra N is 0 by default: the attainable yield of DSSAT already depends on the N of the run, so other N rates
 would not be consistent with it (and for bean QUEFTS ignores N fertiliser, N-fixing crop).
 quefts_index_<crop>.json lists the files (texture, TRNO, planting day) and the rates, for the web plots.
+quefts_recommendations_<crop>.json has one record per texture and planting date with the P and K rates to apply
+and one short message for both (es, en): the lowest P + K whose median yield over the years closes half of the P and K
+yield gap (from the QUEFTS yield without extra P and K up to the DSSAT attainable yield, which has no P or K limit),
+kept only when the median gain of the pair is at least 5 % (as for N) and the gain is positive in 3 of 4 years
+(see recommendation()). The rates are searched every 1 kg/ha on the yields interpolated between the rates of the grid,
+so they are not limited to the grid rates; the messages round them to 5 kg/ha of P2O5 and K2O.
 
 PyQUEFTS is imported when the response is computed, so this module can be imported without it.
 """
@@ -49,6 +55,38 @@ P_TO_P2O5, K_TO_K2O = 2.2914, 1.2046
 PERCENTILES = (10, 25, 50, 75, 90)
 GAIN_PERCENTILES = (25, 50, 75)
 DEFAULT_RATES = {'n': '0', 'p': '0:120:20', 'k': '0:120:20'}
+# P and K recommendation, built as the N recommendation of sh_platform/nitrogen_scatter_plot.js (the lowest rate
+# that reaches a share of the yield response, shown when it raises the yield more than MIN_GAIN_PCT), but the share
+# is GAP_SHARE of the gap between the QUEFTS yield without extra P and K and the DSSAT attainable yield: beyond the
+# first half of the gap QUEFTS gives 1-2 kg of grain per kg of nutrient, so a 90 % target always ends in the highest
+# rates. The yield is the median over the years and the gain must also be positive in 3 of 4 years
+GAP_SHARE = 0.5
+MIN_GAIN_PCT = 5            # of P and K together, over no extra P and K
+MIN_NUTRIENT_GAIN_PCT = 2   # of each nutrient, over the same pair without it
+RECOMMENDATION_STEP = 1     # kg/ha of element: the yields of the rate grid are interpolated to this step to choose
+                            # the rates, so they are not limited to the rates of the grid
+MESSAGE_ROUND = 5           # kg/ha of P2O5 and K2O in the messages
+# one message for P and K together: the yield responds to both (the uptake of each depends on the supply of the
+# other), so the gain is given for the pair and not split by nutrient
+MESSAGES = {
+    'es': {
+        'pk': 'Aplicar {p2o5:.0f} kg/ha de P2O5 y {k2o:.0f} kg/ha de K2O{extra}. Aumento esperado del rendimiento: '
+              '{gain:.0f} %.',
+        'p': 'Aplicar {p2o5:.0f} kg/ha de P2O5{extra}; no se requiere potasio. Aumento esperado del rendimiento: '
+             '{gain:.0f} %.',
+        'k': 'Aplicar {k2o:.0f} kg/ha de K2O{extra}; no se requiere fósforo. Aumento esperado del rendimiento: '
+             '{gain:.0f} %.',
+        'none': 'No se recomienda aplicar{more} fósforo ni potasio; el rendimiento aumentaría menos de {min_gain} %.',
+        'extra': ' además de la fertilización actual', 'more': ' más',
+    },
+    'en': {
+        'pk': 'Apply {p2o5:.0f} kg/ha of P2O5 and {k2o:.0f} kg/ha of K2O{extra}. Expected yield increase: {gain:.0f} %.',
+        'p': 'Apply {p2o5:.0f} kg/ha of P2O5{extra}; no potassium needed. Expected yield increase: {gain:.0f} %.',
+        'k': 'Apply {k2o:.0f} kg/ha of K2O{extra}; no phosphorus needed. Expected yield increase: {gain:.0f} %.',
+        'none': 'No {more}phosphorus or potassium recommended; yield would increase by less than {min_gain} %.',
+        'extra': ' on top of the current fertilization', 'more': 'further ',
+    },
+}
 
 
 def parse_rates(rates):
@@ -181,6 +219,81 @@ def response_table(crop_name, texture, trno, month_day, runs, yields, n_rates, p
     return table.round(1)
 
 
+def interpolate_rates(yields, p_rates, k_rates, step=RECOMMENDATION_STEP):
+    """Yields of year x P x K interpolated (bilinear) from the rate grid to rates every `step` kg/ha."""
+    def weights(rates):
+        fine = np.arange(rates[0], rates[-1] + step / 2, step)
+        w = np.zeros((len(fine), len(rates)))
+        j = np.clip(np.searchsorted(rates, fine, side='right') - 1, 0, len(rates) - 2)
+        t = (fine - rates[j]) / (rates[j + 1] - rates[j])
+        w[np.arange(len(fine)), j], w[np.arange(len(fine)), j + 1] = 1 - t, t
+        return fine, w
+
+    fine_p, wp = weights(p_rates)
+    fine_k, wk = weights(k_rates)
+    return np.einsum('fp,ypk,gk->yfg', wp, yields, wk), fine_p, fine_k
+
+
+def recommendation(texture, trno, month_day, yields, attainable, p_rates, k_rates, base):
+    """P and K rates and messages of a planting date from the yields of year x P x K (extra N = 0).
+
+    The rate pair is the one with the lowest P + K whose median yield closes GAP_SHARE of the gap between the
+    median yield without extra P and K and the median DSSAT attainable yield (`attainable`, one value per year);
+    when no pair of the grid closes it, the pair with the highest median yield is used. As for N, the pair is
+    recommended when it raises the yield at least MIN_GAIN_PCT over no extra P and K (median of the years) and in
+    3 of 4 years; the message gives both rates and the median gain of the pair. A nutrient whose own gain (the
+    pair over the same pair without it, year by year) is below MIN_NUTRIENT_GAIN_PCT, or that does not raise the
+    yield in 3 of 4 years, is left out of the pair before that check.
+    """
+    assert p_rates[0] == 0 and k_rates[0] == 0, 'the first P and K rates must be 0 (no extra fertiliser)'
+    median = np.percentile(yields, 50, axis=0)
+    gap = np.percentile(attainable, 50) - median[0, 0]
+    total = p_rates[:, None] + k_rates[None, :]
+    if gap > 0:
+        target = median >= median[0, 0] + GAP_SHARE * gap
+        if not target.any():
+            target = median >= median.max()
+        ip, ik = np.unravel_index(np.argmin(np.where(target, total, np.inf)), total.shape)
+    else:
+        ip = ik = 0
+
+    def gain_pct(ip, ik, nutrient=None):
+        without = {'p': yields[:, 0, ik], 'k': yields[:, ip, 0], None: yields[:, 0, 0]}[nutrient]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            return np.where(without > 0, 100 * (yields[:, ip, ik] - without) / without, np.nan)
+
+    def relevant(g, min_gain):
+        return np.nanpercentile(g, 50) >= min_gain and np.nanpercentile(g, 25) > 0
+
+    for _ in range(2):
+        keep_p = ip > 0 and relevant(gain_pct(ip, ik, 'p'), MIN_NUTRIENT_GAIN_PCT)
+        keep_k = ik > 0 and relevant(gain_pct(ip, ik, 'k'), MIN_NUTRIENT_GAIN_PCT)
+        ip, ik = (ip if keep_p else 0), (ik if keep_k else 0)
+    if (ip or ik) and not relevant(gain_pct(ip, ik), MIN_GAIN_PCT):
+        ip = ik = 0
+
+    p, k = p_rates[ip], k_rates[ik]
+    gain = np.nanpercentile(gain_pct(ip, ik), GAIN_PERCENTILES) if ip or ik else [0.0] * len(GAIN_PERCENTILES)
+    record = {'texture': texture, 'TRNO': int(trno), 'month_day': month_day,
+              'p_base_kg_ha': float(base['p']), 'k_base_kg_ha': float(base['k']),
+              'p_kg_ha': float(p), 'k_kg_ha': float(k),
+              'p2o5_kg_ha': round(float(p * P_TO_P2O5), 1), 'k2o_kg_ha': round(float(k * K_TO_K2O), 1),
+              **{f'gain_pct_p{q}': round(float(v), 1) for q, v in zip(GAIN_PERCENTILES, gain)}}
+    key = 'pk' if p and k else 'p' if p else 'k' if k else 'none'
+    on_top = (p and base['p'] > 0) or (k and base['k'] > 0) or (key == 'none' and (base['p'] > 0 or base['k'] > 0))
+    rounded = lambda v: MESSAGE_ROUND * max(1, round(v / MESSAGE_ROUND)) if v > 0 else 0
+    record['messages'] = {lang: text[key].format(
+        p2o5=rounded(p * P_TO_P2O5), k2o=rounded(k * K_TO_K2O), gain=gain[GAIN_PERCENTILES.index(50)], min_gain=MIN_GAIN_PCT,
+        extra=text['extra'] if on_top else '', more=text['more'] if on_top else '') for lang, text in MESSAGES.items()}
+    record['yield_p50_kg_ha'] = round(float(np.percentile(yields[:, ip, ik], 50)), 1)
+    record['gap_kg_ha'] = round(float(gap), 1)
+    record['gap_closed_pct'] = round(float(100 * (median[ip, ik] - median[0, 0]) / gap), 1) if gap > 0 else 0.0
+    # at the highest rate of the grid the yield may still be rising: the plateau is beyond the rates evaluated
+    record['at_max_rate'] = [n for n, i, r in (('p', ip, p_rates), ('k', ik, k_rates)) if i > 0 and i == len(r) - 1]
+    record['messages'] = record.pop('messages')
+    return record
+
+
 def quefts_response(run_dir, crop_name, p_rates=DEFAULT_RATES['p'], k_rates=DEFAULT_RATES['k'],
                     n_rates=DEFAULT_RATES['n'], percentile=75, out_dir=None, verbose=True):
     """Write the QUEFTS response CSV files and the index of a village run folder; returns the output folder.
@@ -196,7 +309,8 @@ def quefts_response(run_dir, crop_name, p_rates=DEFAULT_RATES['p'], k_rates=DEFA
     out_dir = out_dir or os.path.join(run_dir, 'quefts')
     os.makedirs(out_dir, exist_ok=True)
 
-    files, base = [], {}
+    files, base, recommendations = [], {}, []
+    n0 = int(np.argmin(np.abs(n_rates)))       # P and K are recommended at the extra N closest to 0
     for texture, pixels in texture_pixels(run_dir).items():
         if not glob.glob(os.path.join(run_dir, texture, 'Summary_*.OUT')) or \
                 not os.path.exists(os.path.join(run_dir, f'yield_data_{texture}.csv')):
@@ -213,6 +327,10 @@ def quefts_response(run_dir, crop_name, p_rates=DEFAULT_RATES['p'], k_rates=DEFA
             fn = f'quefts_response_{crop_name}_{texture}_trno{trno:02d}.csv'
             table.to_csv(os.path.join(out_dir, fn), index=False)
             files.append({'file': fn, 'texture': texture, 'TRNO': int(trno), 'planting_day': month_day})
+            by_rate = yields.reshape(len(runs), len(n_rates), len(p_rates), len(k_rates))[:, n0]
+            fine_yields, fine_p, fine_k = interpolate_rates(by_rate, p_rates, k_rates)
+            recommendations.append(recommendation(texture, trno, month_day, fine_yields, runs.store_att.values,
+                                                  fine_p, fine_k, b))
         if verbose:
             print(f'{texture}: {len(pixels["ph"])} pixels, base N-P-K {b["n"]:g}-{b["p"]:g}-{b["k"]:g} kg/ha, '
                   f'{len(dates)} planting dates ({", ".join(dates.month_day)}) -> {out_dir}')
@@ -220,5 +338,7 @@ def quefts_response(run_dir, crop_name, p_rates=DEFAULT_RATES['p'], k_rates=DEFA
         json.dump({'crop': crop_name, 'n_kg_ha': n_rates.tolist(), 'p_kg_ha': p_rates.tolist(),
                    'k_kg_ha': k_rates.tolist(), 'base_npk_kg_ha': {t: {k: float(v) for k, v in b.items()}
                                                                     for t, b in base.items()},
-                   'files': files}, f, indent=1)
+                   'files': files, 'recommendations': f'quefts_recommendations_{crop_name}.json'}, f, indent=1)
+    with open(os.path.join(out_dir, f'quefts_recommendations_{crop_name}.json'), 'w', encoding='utf-8') as f:
+        json.dump(recommendations, f, indent=1, ensure_ascii=False)
     return out_dir
